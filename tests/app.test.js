@@ -40,7 +40,7 @@ describe('CrissVela Plumbing full workflow & security integration tests', () => 
       minFormSubmitMs: 0,
     });
 
-    db = createDatabase(dbPath);
+    db = await createDatabase(dbPath);
     server = createApp({ db, config });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const addr = server.address();
@@ -49,7 +49,7 @@ describe('CrissVela Plumbing full workflow & security integration tests', () => 
 
   after(async () => {
     await new Promise((resolve) => server.close(resolve));
-    db.close();
+    await db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -393,5 +393,34 @@ describe('CrissVela Plumbing full workflow & security integration tests', () => 
       headers: { Cookie: cookie },
     });
     assert.equal(postLogoutApi.status, 401);
+  });
+
+  test('4. Vercel serverless handler (api/index.js) serves requests cleanly on simulated VERCEL env', async () => {
+    const prevVercel = process.env.VERCEL;
+    const prevDbPath = process.env.DB_PATH;
+    const vercelTmpDb = path.join(tmpDir, 'vercel-sim.sqlite');
+    process.env.VERCEL = '1';
+    process.env.DB_PATH = vercelTmpDb;
+
+    try {
+      const mod = await import(`../api/index.js?t=${Date.now()}`);
+      const vercelServer = (await import('node:http')).default.createServer(mod.default);
+      await new Promise((resolve) => vercelServer.listen(0, '127.0.0.1', resolve));
+      const addr = vercelServer.address();
+      const vUrl = `http://127.0.0.1:${addr.port}`;
+
+      const res = await fetch(`${vUrl}/`);
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.match(html, /Plumbing help when you need it/);
+
+      await new Promise((resolve) => vercelServer.close(resolve));
+      await mod.__closeForTest();
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevDbPath === undefined) delete process.env.DB_PATH;
+      else process.env.DB_PATH = prevDbPath;
+    }
   });
 });

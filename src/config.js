@@ -33,6 +33,8 @@ let ephemeralSecret = null;
 export function getConfig(overrides = {}) {
   loadDotEnv();
 
+  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+
   const sessionSecretEnv = overrides.sessionSecret ?? process.env.SESSION_SECRET ?? '';
   let sessionSecret = sessionSecretEnv.trim();
   if (!sessionSecret) {
@@ -54,11 +56,18 @@ export function getConfig(overrides = {}) {
       ? Math.max(0, Number(minFormSubmitMsRaw))
       : 800;
 
+  const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '';
+  const defaultSiteUrl = vercelHost ? `https://${vercelHost}` : 'http://localhost:3000';
+  const defaultDbPath = isVercel ? '/tmp/crissvela.sqlite' : './data/crissvela.sqlite';
+
   return {
     port: Number.isFinite(port) && port > 0 ? port : 3000,
     nodeEnv: overrides.nodeEnv ?? process.env.NODE_ENV ?? 'development',
-    siteUrl: (overrides.siteUrl ?? process.env.SITE_URL ?? 'http://localhost:3000').replace(/\/+$/, ''),
-    dbPath: path.resolve(overrides.dbPath ?? process.env.DB_PATH ?? './data/crissvela.sqlite'),
+    isVercel,
+    siteUrl: (overrides.siteUrl ?? process.env.SITE_URL ?? defaultSiteUrl).replace(/\/+$/, ''),
+    dbPath: path.resolve(overrides.dbPath ?? process.env.DB_PATH ?? defaultDbPath),
+    tursoUrl: (overrides.tursoUrl ?? process.env.TURSO_DATABASE_URL ?? '').trim(),
+    tursoAuthToken: (overrides.tursoAuthToken ?? process.env.TURSO_AUTH_TOKEN ?? '').trim(),
     adminUsername: (overrides.adminUsername ?? process.env.ADMIN_USERNAME ?? '').trim(),
     adminPassword: overrides.adminPassword ?? process.env.ADMIN_PASSWORD ?? '',
     adminPasswordHash: (overrides.adminPasswordHash ?? process.env.ADMIN_PASSWORD_HASH ?? '').trim(),

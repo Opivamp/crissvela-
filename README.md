@@ -65,6 +65,17 @@ A complete, responsive residential and commercial plumbing website and protected
 | `SESSION_SECRET` | **Yes** (recommended 32+ random chars) | Ephemeral random hex in dev | HMAC secret used to sign staff session cookies, CSRF tokens, and anti-spam form tokens. |
 | `PORT` | No | `3000` | HTTP server port. |
 | `SITE_URL` | No | `http://localhost:3000` | Canonical base URL used in metadata and `/sitemap.xml`. |
-| `DB_PATH` | No | `./data/crissvela.sqlite` | Path to the persistent SQLite database file. |
+| `DB_PATH` | No | `./data/crissvela.sqlite` (`/tmp/crissvela.sqlite` on Vercel) | Path to the local SQLite database file. |
+| `TURSO_DATABASE_URL` | Recommended on Vercel | — | Turso (`libsql://...` or `https://...`) database URL for persistent serverless SQLite storage across cold starts. |
+| `TURSO_AUTH_TOKEN` | Recommended on Vercel | — | Turso database authentication token. |
 | `NODE_ENV` | No | `development` | Runtime environment (`development`, `production`, `test`). |
 | `MIN_FORM_SUBMIT_MS` | No | `800` | Minimum elapsed milliseconds required between form render and submission as part of anti-bot spam protection. |
+
+## Deploying to Vercel
+
+1. Ensure your Vercel Project **Node.js Version** is set to `24.x` (`package.json` specifies `"node": "24.x"`).
+2. Add the required Environment Variables in Vercel (**Settings → Environment Variables**):
+   - `ADMIN_USERNAME`
+   - `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`
+   - `SESSION_SECRET`
+   - *(Recommended for persistent storage across serverless instances)* `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN` (works out of the box via built-in HTTP pipeline with zero extra npm dependencies). Without Turso configured, Vercel uses ephemeral `/tmp/crissvela.sqlite` storage.

@@ -42,7 +42,7 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
 };
 
-export function createApp({ db, config }) {
+export function createAppHandler({ db, config }) {
   const submitLimiter = new RateLimiter(15 * 60 * 1000, 15);
   const lookupLimiter = new RateLimiter(5 * 60 * 1000, 60);
   const loginLimiter = new RateLimiter(15 * 60 * 1000, 12);
@@ -56,16 +56,18 @@ export function createApp({ db, config }) {
   }
 
   function getBaseUrl(req) {
-    if (config.siteUrl && config.siteUrl !== 'http://localhost:3000') {
-      return config.siteUrl;
+    const host = req.headers.host;
+    if (host) {
+      const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : (config.isVercel ? 'https' : 'http');
+      if (!config.siteUrl || config.siteUrl === 'http://localhost:3000') {
+        return `${proto}://${host}`;
+      }
     }
-    const host = req.headers.host || `localhost:${config.port}`;
-    const proto = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
-    return `${proto}://${host}`;
+    return config.siteUrl || `http://localhost:${config.port}`;
   }
 
   function isHttpsRequest(req) {
-    return req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https';
+    return Boolean(req.socket?.encrypted || req.headers['x-forwarded-proto'] === 'https');
   }
 
   function sendHeaders(res, status, headers = {}) {
@@ -101,7 +103,41 @@ export function createApp({ db, config }) {
     res.end();
   }
 
+  function parseRawBody(raw, contentType) {
+    if (!raw) return {};
+    if (contentType === 'application/json') {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        throw new Error('INVALID_JSON');
+      }
+    }
+    if (contentType === 'application/x-www-form-urlencoded') {
+      const params = new URLSearchParams(raw);
+      const obj = {};
+      for (const [k, v] of params.entries()) {
+        obj[k] = v;
+      }
+      return obj;
+    }
+    return { raw };
+  }
+
   async function readBody(req, maxBytes = 1024 * 64) {
+    const contentType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+
+    if (req.body !== undefined) {
+      if (typeof req.body === 'string') {
+        return parseRawBody(req.body, contentType);
+      }
+      if (Buffer.isBuffer(req.body)) {
+        return parseRawBody(req.body.toString('utf8'), contentType);
+      }
+      if (typeof req.body === 'object' && req.body !== null) {
+        return req.body;
+      }
+    }
+
     return new Promise((resolve, reject) => {
       const chunks = [];
       let size = 0;
@@ -116,45 +152,27 @@ export function createApp({ db, config }) {
       });
       req.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
-        const contentType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-        if (!raw) {
-          resolve({});
-          return;
+        try {
+          resolve(parseRawBody(raw, contentType));
+        } catch (err) {
+          reject(err);
         }
-        if (contentType === 'application/json') {
-          try {
-            resolve(JSON.parse(raw));
-          } catch {
-            reject(new Error('INVALID_JSON'));
-          }
-          return;
-        }
-        if (contentType === 'application/x-www-form-urlencoded') {
-          const params = new URLSearchParams(raw);
-          const obj = {};
-          for (const [k, v] of params.entries()) {
-            obj[k] = v;
-          }
-          resolve(obj);
-          return;
-        }
-        resolve({ raw });
       });
       req.on('error', reject);
     });
   }
 
-  function getAuthenticatedSession(req) {
+  async function getAuthenticatedSession(req) {
     const cookies = parseCookies(req);
     const token = cookies[SESSION_COOKIE_NAME];
     if (!token) return null;
-    const session = db.getSession(token);
+    const session = await db.getSession(token);
     if (!session) return null;
     return { token, username: session.username, expiresAt: session.expiresAt };
   }
 
-  function requireAdminApi(req, res) {
-    const session = getAuthenticatedSession(req);
+  async function requireAdminApi(req, res) {
+    const session = await getAuthenticatedSession(req);
     if (!session) {
       sendJson(res, 401, { error: 'Authentication required.' }, { 'Cache-Control': 'no-store' });
       return null;
@@ -192,7 +210,7 @@ export function createApp({ db, config }) {
     return true;
   }
 
-  async function handleRequest(req, res) {
+  return async function handleRequest(req, res) {
     const url = new URL(req.url || '/', getBaseUrl(req));
     const pathname = url.pathname;
     const method = (req.method || 'GET').toUpperCase();
@@ -231,9 +249,11 @@ export function createApp({ db, config }) {
 
       // Public Homepage
       if (method === 'GET' && pathname === '/') {
-        const settings = db.getSettings();
-        const services = db.listServices({ activeOnly: true });
-        const serviceAreas = db.listServiceAreas({ activeOnly: true });
+        const [settings, services, serviceAreas] = await Promise.all([
+          db.getSettings(),
+          db.listServices({ activeOnly: true }),
+          db.listServiceAreas({ activeOnly: true }),
+        ]);
         const formToken = createFormToken(config.sessionSecret);
         const baseUrl = getBaseUrl(req);
 
@@ -272,7 +292,7 @@ export function createApp({ db, config }) {
           sendJson(res, 400, { error: 'Please enter a city name or postal code (at least 2 characters).' });
           return;
         }
-        const result = db.lookupCoverage(q);
+        const result = await db.lookupCoverage(q);
         let message = '';
         if (!result.hasConfiguredAreas) {
           message =
@@ -316,7 +336,7 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const activeServices = db.listServices({ activeOnly: true }).map((s) => s.name);
+        const activeServices = (await db.listServices({ activeOnly: true })).map((s) => s.name);
         const validation = validateServiceRequestInput(body, activeServices);
         if (!validation.valid) {
           sendJson(res, 400, {
@@ -326,7 +346,7 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const created = db.createRequest(validation.data);
+        const created = await db.createRequest(validation.data);
         sendJson(res, 201, {
           referenceCode: created.referenceCode,
           status: created.status,
@@ -349,7 +369,7 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const statusInfo = db.getPublicRequestStatus(ref);
+        const statusInfo = await db.getPublicRequestStatus(ref);
         if (!statusInfo) {
           sendJson(res, 404, {
             found: false,
@@ -369,7 +389,7 @@ export function createApp({ db, config }) {
 
       // Staff Login Page
       if (method === 'GET' && pathname === '/admin/login') {
-        const session = getAuthenticatedSession(req);
+        const session = await getAuthenticatedSession(req);
         if (session) {
           redirect(res, '/admin');
           return;
@@ -430,7 +450,7 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const { token } = db.createSession(username);
+        const { token } = await db.createSession(username);
         const cookieFlags = [
           `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
           'HttpOnly',
@@ -451,12 +471,16 @@ export function createApp({ db, config }) {
 
       // Staff Logout POST
       if (method === 'POST' && pathname === '/admin/logout') {
-        const session = getAuthenticatedSession(req);
+        const session = await getAuthenticatedSession(req);
         const body = await readBody(req);
         if (session) {
-          const csrfOk = verifyCsrfToken(session.token, String(body._csrf || req.headers['x-csrf-token'] || ''), config.sessionSecret);
+          const csrfOk = verifyCsrfToken(
+            session.token,
+            String(body._csrf || req.headers['x-csrf-token'] || ''),
+            config.sessionSecret
+          );
           if (csrfOk) {
-            db.deleteSession(session.token);
+            await db.deleteSession(session.token);
           }
         }
         redirect(res, '/admin/login', {
@@ -468,18 +492,20 @@ export function createApp({ db, config }) {
 
       // Protected Staff Dashboard Page
       if (method === 'GET' && pathname === '/admin') {
-        const session = getAuthenticatedSession(req);
+        const session = await getAuthenticatedSession(req);
         if (!session) {
           redirect(res, '/admin/login', { 'Cache-Control': 'no-store' });
           return;
         }
 
         const csrfToken = createCsrfToken(session.token, config.sessionSecret);
-        const counts = db.getRequestCounts();
-        const requests = db.listRequests();
-        const settings = db.getSettings();
-        const services = db.listServices({ activeOnly: false });
-        const serviceAreas = db.listServiceAreas({ activeOnly: false });
+        const [counts, requests, settings, services, serviceAreas] = await Promise.all([
+          db.getRequestCounts(),
+          db.listRequests(),
+          db.getSettings(),
+          db.listServices({ activeOnly: false }),
+          db.listServiceAreas({ activeOnly: false }),
+        ]);
 
         sendHtml(
           res,
@@ -500,35 +526,32 @@ export function createApp({ db, config }) {
 
       // Admin API: List Requests + Counts
       if (method === 'GET' && pathname === '/api/admin/requests') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
 
         const q = url.searchParams.get('q') || '';
         const status = url.searchParams.get('status') || 'All';
         const urgency = url.searchParams.get('urgency') || 'All';
 
-        sendJson(
-          res,
-          200,
-          {
-            counts: db.getRequestCounts(),
-            requests: db.listRequests({ q, status, urgency }),
-          },
-          { 'Cache-Control': 'no-store' }
-        );
+        const [counts, requests] = await Promise.all([
+          db.getRequestCounts(),
+          db.listRequests({ q, status, urgency }),
+        ]);
+
+        sendJson(res, 200, { counts, requests }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       // Admin API: Export Filtered CSV
       if (method === 'GET' && pathname === '/api/admin/requests/export') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
 
         const q = url.searchParams.get('q') || '';
         const status = url.searchParams.get('status') || 'All';
         const urgency = url.searchParams.get('urgency') || 'All';
 
-        const rows = db.listRequests({ q, status, urgency });
+        const rows = await db.listRequests({ q, status, urgency });
         const header = [
           'Reference',
           'Status',
@@ -580,7 +603,7 @@ export function createApp({ db, config }) {
       // Admin API: Update Request (status, confirmedDate, internalNotes)
       const reqMatch = pathname.match(/^\/api\/admin\/requests\/(\d+)$/);
       if (method === 'PATCH' && reqMatch) {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
@@ -596,7 +619,7 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const updated = db.updateRequestAdmin(reqMatch[1], validation.data);
+        const updated = await db.updateRequestAdmin(reqMatch[1], validation.data);
         if (!updated) {
           sendJson(res, 404, { error: 'Request not found.' }, { 'Cache-Control': 'no-store' });
           return;
@@ -607,7 +630,7 @@ export function createApp({ db, config }) {
           200,
           {
             request: updated,
-            counts: db.getRequestCounts(),
+            counts: await db.getRequestCounts(),
           },
           { 'Cache-Control': 'no-store' }
         );
@@ -616,14 +639,14 @@ export function createApp({ db, config }) {
 
       // Admin API: Get/Update Settings
       if (method === 'GET' && pathname === '/api/admin/settings') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
-        sendJson(res, 200, { settings: db.getSettings() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { settings: await db.getSettings() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       if (method === 'PUT' && pathname === '/api/admin/settings') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
@@ -639,21 +662,21 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const settings = db.updateSettings(validation.data);
+        const settings = await db.updateSettings(validation.data);
         sendJson(res, 200, { settings }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       // Admin API: Service Areas CRUD
       if (method === 'GET' && pathname === '/api/admin/areas') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
-        sendJson(res, 200, { areas: db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { areas: await db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/admin/areas') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
@@ -664,14 +687,14 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const area = db.createServiceArea(validation.data);
-        sendJson(res, 201, { area, areas: db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
+        const area = await db.createServiceArea(validation.data);
+        sendJson(res, 201, { area, areas: await db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       const areaMatch = pathname.match(/^\/api\/admin\/areas\/(\d+)$/);
       if (areaMatch && method === 'PUT') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
@@ -682,40 +705,40 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const area = db.updateServiceArea(areaMatch[1], validation.data);
+        const area = await db.updateServiceArea(areaMatch[1], validation.data);
         if (!area) {
           sendJson(res, 404, { error: 'Service area not found.' }, { 'Cache-Control': 'no-store' });
           return;
         }
-        sendJson(res, 200, { area, areas: db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { area, areas: await db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       if (areaMatch && method === 'DELETE') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
 
-        const ok = db.deleteServiceArea(areaMatch[1]);
+        const ok = await db.deleteServiceArea(areaMatch[1]);
         if (!ok) {
           sendJson(res, 404, { error: 'Service area not found.' }, { 'Cache-Control': 'no-store' });
           return;
         }
-        sendJson(res, 200, { deleted: true, areas: db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { deleted: true, areas: await db.listServiceAreas() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       // Admin API: Services CRUD
       if (method === 'GET' && pathname === '/api/admin/services') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
-        sendJson(res, 200, { services: db.listServices() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { services: await db.listServices() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       if (method === 'POST' && pathname === '/api/admin/services') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
@@ -726,14 +749,14 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const service = db.createService(validation.data);
-        sendJson(res, 201, { service, services: db.listServices() }, { 'Cache-Control': 'no-store' });
+        const service = await db.createService(validation.data);
+        sendJson(res, 201, { service, services: await db.listServices() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       const svcMatch = pathname.match(/^\/api\/admin\/services\/(\d+)$/);
       if (svcMatch && method === 'PUT') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
@@ -744,42 +767,44 @@ export function createApp({ db, config }) {
           return;
         }
 
-        const service = db.updateService(svcMatch[1], validation.data);
+        const service = await db.updateService(svcMatch[1], validation.data);
         if (!service) {
           sendJson(res, 404, { error: 'Service not found.' }, { 'Cache-Control': 'no-store' });
           return;
         }
-        sendJson(res, 200, { service, services: db.listServices() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { service, services: await db.listServices() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       if (svcMatch && method === 'DELETE') {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         const body = await readBody(req);
         if (!requireAdminCsrf(req, res, session, body)) return;
 
-        const ok = db.deleteService(svcMatch[1]);
+        const ok = await db.deleteService(svcMatch[1]);
         if (!ok) {
           sendJson(res, 404, { error: 'Service not found.' }, { 'Cache-Control': 'no-store' });
           return;
         }
-        sendJson(res, 200, { deleted: true, services: db.listServices() }, { 'Cache-Control': 'no-store' });
+        sendJson(res, 200, { deleted: true, services: await db.listServices() }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       // Catch-all for any unauthenticated or unknown /api/admin/* paths
       if (pathname.startsWith('/api/admin')) {
-        const session = requireAdminApi(req, res);
+        const session = await requireAdminApi(req, res);
         if (!session) return;
         sendJson(res, 404, { error: 'Endpoint not found.' }, { 'Cache-Control': 'no-store' });
         return;
       }
 
       // 404 page
-      const settings = db.getSettings();
-      const services = db.listServices({ activeOnly: true });
-      const serviceAreas = db.listServiceAreas({ activeOnly: true });
+      const [settings, services, serviceAreas] = await Promise.all([
+        db.getSettings(),
+        db.listServices({ activeOnly: true }),
+        db.listServiceAreas({ activeOnly: true }),
+      ]);
       const html = renderPublicLayout({
         title: 'Page Not Found | CrissVela Plumbing',
         description: 'The requested page could not be found.',
@@ -804,7 +829,9 @@ export function createApp({ db, config }) {
       console.error('[CrissVela] Request error:', err);
       sendJson(res, 500, { error: 'Internal server error.' });
     }
-  }
+  };
+}
 
-  return http.createServer(handleRequest);
+export function createApp({ db, config }) {
+  return http.createServer(createAppHandler({ db, config }));
 }
